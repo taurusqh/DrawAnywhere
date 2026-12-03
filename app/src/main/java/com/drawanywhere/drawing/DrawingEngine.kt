@@ -3,19 +3,22 @@ package com.drawanywhere.drawing
 /**
  * 绘图核心引擎，管理笔画、撤销/重做与擦除。
  *
- * ## 线程安全（关键）
+ * ## 线程安全
  *
- * 注意：这个类在 ZUI 等厂商 ROM 上可能被多个「窗口 UI 线程」并发访问：
  * ToolPaletteView 与 DrawingCanvasView 分属两个 TYPE_APPLICATION_OVERLAY 窗口，
- * 各自拥有独立的 ViewRootImpl。在联想 ZUI ROM 中，这两个窗口的回调/绘制
- * 线程可能不是同一条线程 —— 工具栏线程调用 undo()/erase() 修改 _strokes，
- * 而画布线程在 onDraw() 里通过 strokes getter/erase 迭代读取 _strokes。
- * 若不加锁，undo 时先 clear() 再 addAll() 的中间态会导致读取线程
- * 抛出 ConcurrentModificationException / IndexOutOfBoundsException 而崩溃。
+ * 各自拥有独立的 ViewRootImpl，在部分厂商 ROM 上二者的回调可能来自不同线程。
+ * 因此本类保持一条统一契约：所有可变状态（_strokes、undoStack、redoStack）的
+ * 写入，以及「作为整份快照读取」都在同一个 [stateLock] 内完成，保证读取方
+ * 永远拿到一致的状态。此为防御性约束。
  *
- * 因此本类内部所有可变状态（_strokes、undoStack、redoStack）的统一契约：
- * 一切写入与「作为整份快照读取」都在同一个 [stateLock] 内完成，保证任意
- * 副本线程读到的永远是一致的完整状态。
+ * ## API 级别红线（曾导致线上强退）
+ *
+ * minSdk 26 而 compileSdk 36：高于 minSdk 的 JDK 方法**能通过编译**，只在运行时炸。
+ * 实际事故：undo()/redo() 用了 `List.removeLast()`（JDK 21 SequencedCollection，
+ * Android 侧 API 35 才有），在 API 33 的联想 ZUI 平板上点撤销必定强退：
+ * `NoSuchMethodError: No virtual method removeLast()... in class Ljava/util/ArrayList;`
+ * 该问题**无法被 JVM 单元测试发现**（Gradle 跑在 JDK 21 上，其 ArrayList 有此方法），
+ * 只能在真机 / 低版本设备暴露。改用 [popLast]，勿改回 `removeLast()`。
  */
 class DrawingEngine {
 
@@ -69,7 +72,7 @@ class DrawingEngine {
                 redoStack.removeAt(0)
             }
             _strokes.clear()
-            _strokes.addAll(undoStack.removeLast())
+            _strokes.addAll(undoStack.popLast())
         }
     }
 
@@ -78,7 +81,7 @@ class DrawingEngine {
             if (redoStack.isEmpty()) return
             pushUndoLocked()
             _strokes.clear()
-            _strokes.addAll(redoStack.removeLast())
+            _strokes.addAll(redoStack.popLast())
         }
     }
 
@@ -187,6 +190,15 @@ class DrawingEngine {
         }
         return indicesToRemove
     }
+
+    /**
+     * 弹出并返回栈顶（末尾）元素。
+     *
+     * **不要用 `List.removeLast()`**：它是 JDK 21 `SequencedCollection` 的方法，
+     * Android 侧 API 35 才提供。compileSdk 36 能编译通过，但 minSdk 26 起的设备
+     * （如 API 33 的联想 ZUI 平板）会在运行时抛 `NoSuchMethodError` 直接强退。
+     */
+    private fun <T> MutableList<T>.popLast(): T = removeAt(lastIndex)
 
     /**
      * 记录当前 _strokes 快照到 undo 栈（锁内调用）。undo 栈有深度上限，
